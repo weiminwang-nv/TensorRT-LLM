@@ -1330,9 +1330,9 @@ if rank == 0:
     file_store.set("stats_port", str(stats_store.port))
 else:
     stats_store = dist.TCPStore("127.0.0.1", int(file_store.get("stats_port")), 2, is_master=False)
-gather = ep_gather(dist.group.WORLD, stats_store, 2)
 send, rows = torch.full((4,), float(rank)), [torch.empty(4) for _ in range(2)]
 if rank == 1:  # a peer that reaches the same all-gather while rank 0 exits, or never does
+    gather = ep_gather(dist.group.WORLD, stats_store, 2)
     while not os.path.exists(exiting + ".atexit"):  # rank 0 is in its exit handlers
         time.sleep(0.01)
     if peer_joins:
@@ -1352,6 +1352,7 @@ geometry = ExpertGeometry(8, 12, 2)
 homes = np.tile(geometry.home_layout(), (2, 1))
 config = rt.DecisionConfig(geometry, TimeModel(1, 1, 1, 0.5, 1, 128), homes, 0, 1, 512)
 decision = rt.DecisionProcess(config)
+gather = ep_gather(dist.group.WORLD, stats_store, 2)
 runtime = rt.AdaptiveRuntime(
     [None, None], None, None, decision, gather,
     torch.device("cpu"), torch.zeros(2, 40, dtype=torch.int32), statistics_buffers(2, 8, "cpu"))
@@ -2055,9 +2056,9 @@ def test_a_close_whose_worker_outlives_it_stays_incomplete_until_the_worker_ends
     ranks = make_ranks([FakeDecision(rank) for rank in range(R)], [0])
     runtime, unhooked = ranks[0], []
     monkeypatch.setattr(rt.atexit, "unregister", unhooked.append)
+    held = threading.Event()
     work = None
     if pending == "gpu_event":
-        held = threading.Event()
         runtime.worker.post(lambda: held.wait(30))
     else:
         work = SimpleNamespace(done=False)
