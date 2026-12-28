@@ -123,7 +123,6 @@ FETCH_BUILD_ARTIFACT_STASH = "fetch-build-artifact"
 // that they match.
 FETCH_ABSENT = 2
 FETCH_TRANSFER_FAILED = 4
-CBTS_READ_MINUTES = 10
 
 X86_64_TRIPLE = "x86_64-linux-gnu"
 AARCH64_TRIPLE = "aarch64-linux-gnu"
@@ -872,9 +871,6 @@ def prepareDispatcher(pipeline, remote, cluster, String config, String jobWorksp
         } else {
             result.keep = [scriptFetchHelperPathNode]
             result.pendingFiles = files
-        }
-        if (sbatch != null && !sbatch.infraDryRun) {
-            result.prefetched = prefetchTestlistInputs(pipeline, reader, sbatch.stageName, sbatch.postTag, reader.tmpDir)
         }
         return result
     }
@@ -2252,16 +2248,33 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
     return payload.tokenize()[0]
 }
 
-// A supplied map is final. Never bind a credential on a node that already ran wheel code.
-// Consumers use the verified file in place. Only the original read needs a timeout.
-def fetchOrUsePrefetched(pipeline, Map prefetched, String artifactPath, int timeoutMinutes = 0)
+// Reads artifactPath to dest as fetchBuildArtifact does in "download" or "download-status" mode,
+// unless the caller hands over prefetched: the reads that it made earlier with
+// prefetchBuildArtifact, as a map from an artifact path to [status: the read helper's exit status,
+// file: the local copy when the status is 0]. With a map, nothing is read and no credential is
+// bound here: dest is copied from the map's file, and a path that the map lacks counts as
+// FETCH_ABSENT.
+def fetchOrUsePrefetched(pipeline, Map prefetched, String artifactPath, String dest, String mode = "download")
 {
     if (prefetched == null) {
-        prefetched = [:]
-        def dir = env.WORKSPACE_TMP ?: pipeline.pwd(tmp: true)
-        prefetchBuildArtifact(pipeline, null, prefetched, artifactPath, dir, timeoutMinutes)
+        return fetchBuildArtifact(pipeline, artifactPath, dest, mode)
     }
-    return prefetched[artifactPath] ?: [status: FETCH_ABSENT]
+    if (!(mode in ["download", "download-status"])) {
+        pipeline.error("fetchOrUsePrefetched: unsupported mode '${mode}'")
+    }
+    def entry = prefetched[artifactPath.toString()]
+    def status = entry == null ? FETCH_ABSENT : entry.status
+    if (status == 0) {
+        pipeline.sh(label: "Use the earlier read of ${artifactPath}", script: "cp '${entry.file}' '${dest}'")
+    }
+    if (mode == "download-status") {
+        return status
+    }
+    if (status != 0) {
+        pipeline.error("${artifactPath} could not be read earlier in this step " +
+            "(fetch_build_artifact.sh exit status ${status}); its message above says why.")
+    }
+    return null
 }
 
 // Tells whether e, a FlowInterruptedException, is the expiry of the caller's own timeout step: one
@@ -2282,9 +2295,9 @@ def ownTimeoutExpired(e, startMs, int limitMinutes)
 // fetchOrUsePrefetched. A read that runs out of timeoutMinutes, when given, or that fails outside
 // the helper is recorded as FETCH_TRANSFER_FAILED. An abort propagates, and so does the expiry of
 // a timeout that encloses the read.
-def prefetchBuildArtifact(pipeline, Map reader, Map prefetched, String artifactPath, String dir, int timeoutMinutes = 0)
+def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String dir, int timeoutMinutes = 0)
 {
-    def file = "${dir}/${UUID.randomUUID().toString()}-${artifactPath.tokenize('/').last()}"
+    def file = "${dir}/${prefetched.size()}-${artifactPath.tokenize('/').last()}"
     def status = FETCH_TRANSFER_FAILED
     // The time at which the read's timeout step is entered; a read without a limit enters none.
     def startMs = null
@@ -2292,10 +2305,10 @@ def prefetchBuildArtifact(pipeline, Map reader, Map prefetched, String artifactP
         if (timeoutMinutes > 0) {
             startMs = System.currentTimeMillis()
             pipeline.timeout(time: timeoutMinutes, unit: 'MINUTES') {
-                status = fetchBuildArtifact(pipeline, artifactPath, file, "download-status", reader)
+                status = fetchBuildArtifact(pipeline, artifactPath, file, "download-status")
             }
         } else {
-            status = fetchBuildArtifact(pipeline, artifactPath, file, "download-status", reader)
+            status = fetchBuildArtifact(pipeline, artifactPath, file, "download-status")
         }
     } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
         // Running out of timeoutMinutes is recorded like any failed read; user aborts, upstream
@@ -2313,36 +2326,31 @@ def prefetchBuildArtifact(pipeline, Map reader, Map prefetched, String artifactP
     return status
 }
 
-// Both sbatch and package sanity need these files before test selection.
-def prefetchTestlistInputs(pipeline, Map reader, String stageName, String postTag, String dir)
+// Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
+// package, so that a step can make them before code from a wheel runs on the node: the merged
+// waives and initial TOT snapshot, the CBTS test-db archive when CBTS narrowed the run, and the
+// archives of the stage's earlier attempts when postTag names a retry. Returns them for
+// fetchOrUsePrefetched.
+def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
-    prefetchBuildArtifact(pipeline, reader, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
+    pipeline.sh "mkdir -p '${dir}'"
+    prefetchBuildArtifact(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
+    if (env.gitlabCommit) {
+        prefetchBuildArtifact(pipeline, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
+    }
     def cbts = isExtraStage(stageName, testFilter) ? null : testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
-        prefetchBuildArtifact(pipeline, reader, prefetched, cbts.cbts_test_db_artifact_path, dir, CBTS_READ_MINUTES)
+        prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
     }
     if (testFilter[(REUSE_TEST)] != false) {
         priorAttemptTags(postTag).each { priorTag ->
-            prefetchBuildArtifact(pipeline, reader, prefetched,
+            prefetchBuildArtifact(pipeline, prefetched,
                 "${UPLOAD_PATH}/test-results/results-${stageName}${priorTag}.tar.gz", dir)
         }
     }
     return prefetched
-}
-
-// Read all optional inputs before package sanity runs code from a wheel.
-def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
-{
-    pipeline.sh "mkdir -p '${dir}'"
-    return withBuildArtifactReader(pipeline) { reader ->
-        def prefetched = prefetchTestlistInputs(pipeline, reader, stageName, postTag, dir)
-        if (env.gitlabCommit) {
-            prefetchBuildArtifact(pipeline, reader, prefetched,
-                "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
-        }
-        return prefetched
-    }
 }
 
 def cppTestArtifactPath(String config, String stageName)
@@ -2520,7 +2528,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID, usedSbatch: true])
 
                 def dispatcher = prepareDispatcher(pipeline, remote, cluster, config, jobWorkspace, jobUID,
-                    [earlySubmit: fatEarlySubmit, stageName: stageName, postTag: postTag, tmpDir: tmpDir, infraDryRun: infraDryRun])
+                    [earlySubmit: fatEarlySubmit, tmpDir: tmpDir])
                 scriptPreparePathNode = dispatcher.preparePath
                 def llmTarArtifactPath = dispatcher.artifactPath
                 def llmTarfile = dispatcher.url
@@ -2537,13 +2545,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 if (modelExpress) {
                     jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755"]]
                 }
+
                 // Generate Test List and Upload to Frontend Node
                 def makoArgs = getMakoArgsFromStageName(stageName, true)
+                // TODO: currently the options will only be processed if the first
+                // line is "Mako options:", maybe we can make it more generic, which
+                // if the line cannot be split by "=", just ignore that line.
                 def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
                 String clusterNameForDurations = useClusterDurations ? partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_') : null
-                def rendered = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson,
-                    clusterNameForDurations, dispatcher.prefetched)
-                def testListPathLocal = rendered.path
+                def testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson, clusterNameForDurations)
                 if (splits.toString() == "1") {
                     unsplitTestListLocal = testListPathLocal
                 }
@@ -2553,7 +2563,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // overwrite in place could let it see a partial list and silently run a subset.
                 // A rename in the same directory lets a reader see the whole old or new file.
                 jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
-                if (rendered.hasCompanion) {
+                if (fileExists("${testListPathLocal}.cbts")) {
                     jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
                 }
 
@@ -2561,11 +2571,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     sh "mkdir -p ${llmPath} && : > ${waivesListPathLocal}"
                 } else {
                     // Download and Merge waives.txt
-                    mergeWaivesTxt(pipeline, llmSrcLocal, stageName, dispatcher.prefetched)
+                    mergeWaivesTxt(pipeline, llmSrcLocal, stageName)
 
                     // Add passed test list from previous pipeline run to the waives.txt
                     if (testFilter[(REUSE_TEST)] != false) {
-                        reusePassedTestResults(pipeline, llmSrcLocal, stageName, waivesListPathLocal, postTag, dispatcher.prefetched)
+                        reusePassedTestResults(pipeline, llmSrcLocal, stageName, waivesListPathLocal, postTag)
                     }
                 }
 
@@ -2582,9 +2592,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             ./.coveragerc
                         cat ./.coveragerc
                     """
+                } else {
+                    sh "touch ./.coveragerc"
                 }
-                def coverageSource = isCbtsStage(stageName) ? "${llmPath}/.coveragerc" : "/dev/null"
-                jobFiles += [[local: coverageSource, remote: coverageConfigFile, mode: "644"]]
+                jobFiles += [[local: "${llmPath}/.coveragerc", remote: coverageConfigFile, mode: "644"]]
 
                 String pytestUtil = ""
                 if (nodeCount > 1) {
@@ -2608,7 +2619,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     if (clusterDurationsPathNode) {
                         extraArgs += ["--durations-path=${clusterDurationsPathNode}"]
                     }
-                    if (rendered.hasCompanion) {
+                    if (fileExists("${testListPathLocal}.cbts")) {
                         extraArgs += ["--cbts-test-list=${testListPathNode}.cbts"]
                     }
                 }
@@ -2953,7 +2964,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     waivesListPathNode,
                     coverageConfigFile
                 ]
-                if (rendered.hasCompanion) {
+                if (fileExists("${testListPathLocal}.cbts")) {
                     filesToKeepWhenRetry += ["${testListPathNode}.cbts"]
                 }
                 if (cluster.containerRuntime.toString() == "ENROOT") {
@@ -3860,7 +3871,6 @@ def isExtraStage(String stageName, Map filters) {
 }
 
 // Return the OpenSearch regexp for sibling shards and their CBTS variants.
-@NonCPS
 String getTestReuseStagePattern(String stageName) {
     def stageNamePrefix = stageName.replaceFirst(/-\d+(_of_\d+)?(-cbts)?$/, "")
     return "${stageNamePrefix}-[0-9]+(_of_[0-9]+)?(-cbts)?"
@@ -5115,7 +5125,6 @@ def generateStageFailTestResultXml(stageName, subName, failureLog, resultPath) {
         </failure></testcase></testsuite></testsuites>"""
 }
 
-@NonCPS
 def transformMakoArgsToJson(optList) {
     def makoOpts = [:]
     def startedMakoOpts = false
@@ -5136,8 +5145,10 @@ def transformMakoArgsToJson(optList) {
             // Try to convert nulls, booleans, and floats into the correct type
             if (value != null) {
                 if (value.toLowerCase() == "none") {
+                    echo "Converted mako param '${param}' value '${value}' to 'null'"
                     value = null
                 } else if (value.toLowerCase() in ["true", "false"]) {
+                    echo "Converted mako param '${param}' value '${value}' to Boolean '${value.toBoolean()}'"
                     value = value.toBoolean()
                 }
             }
@@ -5148,7 +5159,11 @@ def transformMakoArgsToJson(optList) {
         }
     }
 
-    return JsonOutput.toJson(makoOpts)
+    def makoOptsJson = JsonOutput.toJson(makoOpts)
+
+    // Print and return the Test DB Query as a JSON string
+    echo "Test DB Mako opts: ${makoOptsJson}"
+    return makoOptsJson
 }
 
 def getMakoOpts(getMakoScript, makoArgs=[]) {
@@ -5192,7 +5207,6 @@ def getMakoOpts(getMakoScript, makoArgs=[]) {
     return makoOptsJson
 }
 
-@NonCPS
 def parseTaskConfigFromStageName(String stageName) {
     def taskConfig = null
     def matcher = (stageName =~ /([^-]+)(?:-(\d+)_GPUs)?(?:-(\d+)_Nodes)?/)
@@ -5206,12 +5220,10 @@ def parseTaskConfigFromStageName(String stageName) {
     return taskConfig
 }
 
-@NonCPS
 boolean isPostMergeStage(String stageName) {
     return stageName.contains("Post-Merge")
 }
 
-@NonCPS
 def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
     def makoArgs = [isPostMergeStage(stageName) ? "stage=post_merge" : "stage=pre_merge"]
     // Determine the backend type based on keywords in stageName
@@ -5310,7 +5322,13 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         }
     }
 
-    // Log the resolved match with the stage and context, including predefined matches.
+    // Log the resolved mako match on every render, tagged with stage+context.
+    // transformMakoArgsToJson already echoes the bare JSON ("Test DB Mako opts:"),
+    // but unlabeled and far upstream of the render; the preDefinedMakoOpts path
+    // skips it entirely. This co-locates the match with the stage/context and the
+    // "-> N tests" summary below under one greppable renderTestDB: prefix, so a
+    // wrong-but-non-empty render (a stale/unexpected sysinfo value selecting the
+    // wrong block) is diagnosable per stage, not just the "na"/empty cases.
     echo "renderTestDB: stage=${stageName} context=${testContext} mako match: ${makoOpts}"
 
     if (makoOpts.contains('"na"')) {
@@ -5322,34 +5340,72 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
              "Test-db blocks conditioned on those properties (e.g. linux_distribution_name: ubuntu*) " +
              "will NOT be selected."
     }
-    // Use only this attempt's filtered list. A failed read must not select a stale
-    // YAML file left by a previous attempt in the same workspace.
+    // Artifacts built before ci_versions.properties existed (e.g. via reuse_build)
+    // lack the file; fall back to the version those artifacts were pinned to.
+    def ciVersionsPath = "${llmSrc}/jenkins/ci_versions.properties"
+    def ciVersions = fileExists(ciVersionsPath)
+        ? readProperties(file: ciVersionsPath)
+        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
+    sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
+    // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
+    // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
+    // through the read helper, or take it from the reads that the caller made
+    // earlier (prefetched). This avoids re-running main.py locally and
+    // avoids passing large PR-diff payloads as Jenkins parameters (env vars).
+    // If the read or the extraction fails or runs out of time, the override
+    // directory will be absent below, the overrideYaml check will fail, and
+    // renderTestDB falls back to the source test-db. An abort propagates, and
+    // so does the expiry of a timeout that encloses the read.
     def cbts = isExtraStage(stageName, testFilter) ? null : testFilter[(CBTS_RESULT)]
-    def sourceTestDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
-    def testDBPath = sourceTestDBPath
-    if (cbts?.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
+    if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
+        // Always re-fetch: a reused workspace may hold a stale cbts_test_db/ shadowing this build's YAMLs.
+        def cbtsArchive = "${pipeline.pwd(tmp: true)}/cbts_test_db-${UUID.randomUUID().toString()}.tar.gz"
+        // The read's time limit, and the time at which its timeout step is entered.
+        def readMinutes = 10
+        def readStartMs = null
         try {
-            def archive = fetchOrUsePrefetched(pipeline, prefetched, cbts.cbts_test_db_artifact_path, CBTS_READ_MINUTES)
-            if (archive.status == 0) {
-                def root = "${archive.file}.d"
-                def filtered = "${root}/${cbts.test_db_dir_override}"
-                sh(label: "Extract filtered test-db", script: """
-                    archive='${archive.file}'
-                    trap 'rm -f "\$archive"' EXIT
-                    mkdir '${root}'
-                    tar -xzf "\$archive" -C '${root}'
-                    test -s '${filtered}/${testContext}.yml'
-                """)
-                testDBPath = filtered
+            def status = null
+            readStartMs = System.currentTimeMillis()
+            timeout(time: readMinutes, unit: 'MINUTES') {
+                status = fetchOrUsePrefetched(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", cbtsArchive, "download-status")
+            }
+            if (status == 0) {
+                sh "tar xzf '${cbtsArchive}' -C ${llmSrc}"
+                echo "CBTS Layer 3: extracted cbts_test_db from artifact"
             } else {
-                echo "CBTS: read failed (exit ${archive.status}); using the source test-db"
+                echo "CBTS Layer 3: artifact read failed (fetch_build_artifact.sh exited ${status}, " +
+                     "see its message above); falling back to source test-db"
+            }
+        } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+            // Running out of the read's own time falls back like any failed read; user
+            // aborts, upstream pipeline interruptions and the expiry of an enclosing
+            // timeout must keep propagating.
+            if (ownTimeoutExpired(e, readStartMs, readMinutes)) {
+                echo "CBTS Layer 3: artifact read timed out after ${readMinutes} min; falling back to source test-db"
+            } else {
+                throw e
             }
         } catch (InterruptedException e) {
             throw e
         } catch (Exception e) {
-            echo "CBTS: filtered test-db unavailable (${e.message}); using the source test-db"
+            echo "CBTS Layer 3: artifact read failed " +
+                 "(${e.class.simpleName}: ${e.message}); falling back to source test-db"
+        } finally {
+            sh "rm -f '${cbtsArchive}'"
         }
     }
+    def testDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
+    if (cbts != null && cbts.test_db_dir_override) {
+        def overrideYaml = "${llmSrc}/${cbts.test_db_dir_override}/${testContext}.yml"
+        def overrideOk = sh(returnStdout: true, script: "test -s ${overrideYaml} && echo yes || echo no").trim()
+        if (overrideOk == "yes") {
+            testDBPath = "${llmSrc}/${cbts.test_db_dir_override}"
+            echo "CBTS [${cbts.scope}]: rendering test list from filtered test-db at ${testDBPath}"
+        } else {
+            echo "CBTS [${cbts.scope}]: ${overrideYaml} missing/empty -- falling back to source test-db"
+        }
+    }
+    def sourceTestDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
     if (preserveCbtsShardScope() && testDBPath != sourceTestDBPath &&
             !packagedPytestSupportsCbts(llmSrc)) {
         echo "CBTS: packaged pytest lacks shard-intersection options; " +
@@ -5357,30 +5413,26 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         testDBPath = sourceTestDBPath
     }
     def testList = "${llmSrc}/${testContext}.txt"
-    // Keep the package pin, the render and the count on the same node. Only builds that
-    // predate ci_versions.properties use the fallback version.
-    def render = """
-        versions='${llmSrc}/jenkins/ci_versions.properties'
-        if [ -f "\$versions" ]; then
-            version=\$(sed -n 's/^TRT_TEST_DB_VERSION=//p' "\$versions")
-            test -n "\$version"
-        else
-            version=1.8.5+bc6df7
-        fi
-        pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed "trt-test-db==\$version"
-        rm -f '${testList}.cbts'
-        render_list() {
-            trt-test-db -d "\$1" --context '${testContext}' --test-names \\
-                --output '${testList}' --match "${escapeShellDoubleQuoted(makoOpts)}"
-        }
-        render_list '${testDBPath}'
-    """
-    boolean hasCompanion = preserveCbtsShardScope() && testDBPath != sourceTestDBPath
-    if (hasCompanion) {
+    def testDBQueryCmd = [
+        "trt-test-db",
+        "-d",
+        testDBPath,
+        "--context",
+        testContext,
+        "--test-names",
+        "--output",
+        testList,
+        "--match",
+        "'${makoOpts}'"
+    ].join(" ")
+
+    sh "rm -f ${testList}.cbts"
+    sh(label: "Render test list from test-db", script: testDBQueryCmd)
+    if (preserveCbtsShardScope() && testDBPath != "${llmSrc}/tests/integration/test_lists/test-db") {
         // The source tree can belong to the test container's UID. Jenkins
         // writeFile runs as the agent UID, so create the companion in the same
         // container as trt-test-db instead of changing workspace permissions.
-        render += """
+        sh(label: "Write CBTS companion in the test container", script: """
             python3 - '${testList}' '${testList}.cbts' <<'CBTS_PY'
 from pathlib import Path
 import sys
@@ -5388,9 +5440,11 @@ lines = Path(sys.argv[1]).read_text().splitlines()
 cleaned = [line.replace('ISOLATION,', '').replace(',ISOLATION', '').replace(' ISOLATION', '').strip() for line in lines]
 Path(sys.argv[2]).write_text('\\n'.join(cleaned))
 CBTS_PY
-            render_list '${sourceTestDBPath}'
-            echo 'CBTS: ${stageName} preserves its original shard; filtering cases after pytest-split'
-        """
+        """)
+        def sourceQuery = testDBQueryCmd.replace(
+            "-d ${testDBPath}", "-d ${llmSrc}/tests/integration/test_lists/test-db")
+        sh(label: "Render original test list for shard assignment", script: sourceQuery)
+        echo "CBTS: ${stageName} preserves its original shard; filtering cases after pytest-split"
     }
 
     // Count non-empty lines, not newlines: trt-test-db writes the test names
@@ -5401,16 +5455,11 @@ CBTS_PY
     // render -> count "0"); accept only that, so a read failure (exit 2:
     // missing file, unreadable, etc.) still aborts the step instead of being
     // silently masked.
-    def testCount = sh(label: "Render test list from test-db", returnStdout: true, script: """
-        {
-            ${render}
-            cat '${testList}'
-        } >&2
-        grep -c . -- '${testList}' || test \$? -eq 1
-    """).trim()
-    def testDBLabel = hasCompanion ? "source (CBTS after sharding)" :
+    def testCount = sh(returnStdout: true, script: "grep -c . -- ${testList} || test \$? -eq 1").trim()
+    def testDBLabel = fileExists("${testList}.cbts") ? "source (CBTS after sharding)" :
         (testDBPath != sourceTestDBPath ? "CBTS-narrowed [${cbts.scope}]" : "source")
     echo "renderTestDB: stage=${stageName} context=${testContext} test-db=${testDBLabel} dir=${testDBPath} -> ${testCount} tests"
+    sh(script: "cat ${testList}")
     if (testCount == "0") {
         // An empty render is never legitimate here: every launched stage must
         // have tests (CBTS drops stages with an empty selection before launch).
@@ -5425,7 +5474,7 @@ CBTS_PY
     }
     recordRenderedStageAttemptEstimate(pipeline, llmSrc, testList, stageName, testCount, clusterName)
 
-    return [path: testList, hasCompanion: hasCompanion]
+    return testList
 }
 
 def getSSHConnectionPorts(portConfigFile, stageName)
@@ -5491,12 +5540,12 @@ def getSSHConnectionPorts(portConfigFile, stageName)
 
 def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
     try {
-        def waives = fetchOrUsePrefetched(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt")
-        if (waives.status != 0) {
-            echo "Merged waives.txt unavailable for ${stageName} (exit ${waives.status}); using the package copy."
-            return
+        fetchOrUsePrefetched(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", "waives.txt")
+        if (!fileExists("waives.txt")) {
+            error "There is no merged waives.txt file, use the default waives.txt."
         }
-        sh "mv -f '${waives.file}' '${llmSrc}/tests/integration/test_lists/waives.txt'"
+        sh "mv waives.txt ${llmSrc}/tests/integration/test_lists/waives.txt"
+        echo "Download merged waives.txt successfully"
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
@@ -5513,13 +5562,9 @@ boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [
     try {
         def auditDir = "${WORKSPACE}/${stageName}/waive_refresh"
         def initialWaives = "${auditDir}/initial_tot_waives.txt"
-        def initial = fetchOrUsePrefetched(this, prefetched,
-            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt")
-        if (initial.status != 0) {
-            echo "Initial TOT waives unavailable for ${stageName} (exit ${initial.status}); keeping the original failure."
-            return false
-        }
-        sh "mkdir -p '${auditDir}' && mv -f '${initial.file}' '${initialWaives}'"
+        sh "mkdir -p ${auditDir}"
+        fetchOrUsePrefetched(this, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", initialWaives)
         withEnv([
             "WAIVE_REFRESH_SCRIPT=${llmSrc}/jenkins/scripts/refresh_test_waives.py",
             "WAIVE_REFRESH_STAGE=${stageName}",
@@ -5587,10 +5632,35 @@ boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [
  */
 def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTag = "", Map prefetched = null) {
     try {
+        def reusedTests = []
         def workDir = "${WORKSPACE}/${stageName}"
-        // An infra retry can recover passes that are not in OpenSearch yet.
+        sh "mkdir -p ${workDir}"
+
+        // 1. OpenSearch lookup -- tests that PASSED in a previous pipeline run
+        //    for this commit + sibling stage shards. CBTS and non-CBTS results
+        //    are merged only at testcase granularity.
+        def passedTestListFile = "${workDir}/passed_test_list.txt"
+        def stageNamePattern = getTestReuseStagePattern(stageName)
+        def queryStatus = sh(returnStatus: true, script: """
+            python3 ${llmSrc}/jenkins/scripts/open_search_query.py \
+            --commit-id ${env.gitlabCommit} \
+            --stage-name-pattern '${stageNamePattern}' \
+            --output-file ${passedTestListFile}
+        """)
+        // Exit code 3 indicates validated partial output from an incomplete query.
+        if (queryStatus in [0, 3] && fileExists(passedTestListFile)) {
+            if (queryStatus == 3) {
+                echo "OpenSearch passed-test lookup incomplete; reusing only results from successful pages"
+            }
+            reusedTests += readFile(file: passedTestListFile).readLines().collect { it.trim() }.findAll { it }
+        } else if (queryStatus != 0) {
+            echo "OpenSearch passed-test lookup failed; ignoring DB reuse results and continuing with prior-attempt recovery"
+        }
+
+        // 2. Prior-attempt recovery -- tests that PASSED in an earlier attempt
+        //    of THIS pipeline run before infra retry fired. Only runs if postTag
+        //    decodes as a retry attempt (matches "...-attempt-N").
         def priorTags = priorAttemptTags(postTag)
-        def priorPasses = ""
         if (!priorTags.isEmpty()) {
             def priorXmls = []
             priorTags.each { priorTag ->
@@ -5602,12 +5672,15 @@ def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTa
                 // that it is visible without dropping the reuse found elsewhere.
                 def failure = null
                 try {
-                    def archive = fetchOrUsePrefetched(pipeline, prefetched, "${UPLOAD_PATH}/test-results/${tarName}")
-                    if (archive.status == FETCH_ABSENT) {
+                    sh "mkdir -p ${priorDir}"
+                    def status = fetchOrUsePrefetched(pipeline, prefetched, "${UPLOAD_PATH}/test-results/${tarName}",
+                        "${priorDir}/${tarName}", "download-status")
+                    if (status == FETCH_ABSENT) {
                         echo "Prior attempt artifact ${tarName} not present; skipping"
-                    } else if (archive.status != 0) {
-                        failure = "fetch_build_artifact.sh exited ${archive.status}, see its message above"
+                    } else if (status != 0) {
+                        failure = "fetch_build_artifact.sh exited ${status}, see its message above"
                     } else {
+                        sh "cd ${priorDir} && tar -xzf ${tarName}"
                         // results.xml may live at ${stageName}/results.xml inside the
                         // tar, or at the tar's root depending on how it was packaged.
                         // Scan both. Also match superseded-results*.xml: a suppressed
@@ -5615,13 +5688,8 @@ def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTa
                         // (so the build-level junit does not re-ingest the superseded
                         // attempt), but its PASSED tests are still valid to reuse here --
                         // extract_passed_tests only pulls the passing subset.
-                        def xmlFiles = sh(returnStdout: true, script: """
-                            archive='${archive.file}'
-                            trap 'rm -f "\$archive"' EXIT
-                            mkdir -p '${priorDir}'
-                            tar -xzf "\$archive" -C '${priorDir}'
-                            find '${priorDir}' -maxdepth 4 \\( -name 'results*.xml' -o -name 'superseded-results*.xml' \\) | paste -sd, -
-                        """).trim()
+                        def xmlFiles = sh(returnStdout: true,
+                                          script: "find ${priorDir} -maxdepth 4 \\( -name 'results*.xml' -o -name 'superseded-results*.xml' \\) 2>/dev/null | tr '\\n' ',' | sed 's/,\$//'").trim()
                         if (xmlFiles) {
                             priorXmls += xmlFiles.split(',') as List
                         }
@@ -5638,44 +5706,41 @@ def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTa
                 }
             }
             if (!priorXmls.isEmpty()) {
-                priorPasses = """
-                    python3 '${llmSrc}/jenkins/scripts/test_rerun.py' extract_passed_tests \\
-                        --output-file '${workDir}/prior_attempt_passed.txt' \\
-                        --input-files "${escapeShellDoubleQuoted(priorXmls.join(','))}"
-                    set -- "\$@" '${workDir}/prior_attempt_passed.txt'
+                def priorPassedFile = "${workDir}/prior_attempt_passed.txt"
+                sh """
+                    python3 ${llmSrc}/jenkins/scripts/test_rerun.py \
+                    extract_passed_tests \
+                    --output-file ${priorPassedFile} \
+                    --input-files ${priorXmls.join(',')}
                 """
+                if (fileExists(priorPassedFile)) {
+                    def priorPasses = readFile(file: priorPassedFile).readLines().collect { it.trim() }.findAll { it }
+                    if (!priorPasses.isEmpty()) {
+                        echo "Reusing ${priorPasses.size()} passed test(s) from prior attempt(s): ${priorTags}"
+                    }
+                    reusedTests += priorPasses
+                }
             }
         }
 
-        // Keep test names on the agent. Exit code 3 means only some pages were available.
-        sh(label: "Reuse passed tests", script: """
-            mkdir -p '${workDir}'
-            passed='${workDir}/passed_test_list.txt'
-            rm -f "\$passed"
-            status=0
-            python3 '${llmSrc}/jenkins/scripts/open_search_query.py' \\
-                --commit-id '${env.gitlabCommit}' \\
-                --stage-name-pattern '${getTestReuseStagePattern(stageName)}' \\
-                --output-file "\$passed" || status=\$?
-            set --
-            case "\$status" in
-                0|3)
-                    if [ "\$status" = 3 ]; then
-                        echo 'OpenSearch passed-test lookup incomplete; reusing only results from successful pages'
-                    fi
-                    if [ -f "\$passed" ]; then set -- "\$passed"; fi
-                    ;;
-                *) echo 'OpenSearch passed-test lookup failed; using only prior attempts' ;;
-            esac
-            ${priorPasses}
-            if [ "\$#" -gt 0 ]; then
-                awk '
-                    { gsub(/^[[:space:]]+|[[:space:]]+\$/, "") }
-                    length && !seen[\$0]++ { print \$0 " SKIP (Reused from previous pipeline)"; count++ }
-                    END { print "Reused tests: " count+0 > "/dev/stderr" }
-                ' "\$@" >> '${waivesTxt}'
-            fi
-        """)
+        // 3. Dedupe and append everything to waives.txt as SKIPs.
+        reusedTests = reusedTests.unique()
+        if (reusedTests.size() > 0) {
+            def reusedTestsContent = reusedTests.collect { test ->
+                "${test} SKIP (Reused from previous pipeline)"
+            }.join('\n')
+
+            echo "Reused tests:\n${reusedTestsContent}"
+
+            sh(label: "Append Reused Tests", script: """
+cat >> ${waivesTxt} << 'REUSED_TESTS_EOF'
+${reusedTestsContent}
+REUSED_TESTS_EOF
+""")
+            echo "Appended ${reusedTests.size()} reused tests to ${waivesTxt}"
+        } else {
+            echo "No reused tests found"
+        }
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
@@ -6141,7 +6206,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             clusterDurationsPath = "${llmSrc}/tests/integration/defs/.test_durations_${clusterKey}"
         }
 
-        def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, clusterNameForDurations, prefetchedReads).path
+        def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, clusterNameForDurations, prefetchedReads)
         def waivesFilePath = infraDryRun
             ? "${llmSrc}/infra_dry_run_waives.txt"
             : "${llmSrc}/tests/integration/test_lists/waives.txt"
@@ -6173,22 +6238,22 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             printf '%s\\n' "$wheel" | sed -n 's/^Location: //p'
             printf '%s\\n' "$LD_LIBRARY_PATH"
         ''').readLines()
-        def wheelPath = libraryPaths[0]
+        def TRTLLM_WHL_PATH = libraryPaths[0]
         def coverageConfigFile = "${llmSrc}/${stageName}/.coveragerc"
+        sh "mkdir -p ${llmSrc}/${stageName} && touch ${coverageConfigFile}"
         // CBTS stages render coveragerc.template; all other stages leave the rcfile empty (no coverage). Keep in sync with the SLURM branch.
         if (isCbtsStage(stageName)) {
+            // K8s runner knows TRTLLM_WHL_PATH here, so all placeholders are substituted at controller time (no worker-side sed).
             sh """
-                mkdir -p ${llmSrc}/${stageName} ${WORKSPACE}/${stageName}
+                mkdir -p ${WORKSPACE}/${stageName}
                 cp ${llmSrc}/jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template ${coverageConfigFile}
                 sed -i \\
-                    -e 's|@TRTLLM_WHEEL_PATH@|${wheelPath}|g' \\
+                    -e 's|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHL_PATH}|g' \\
                     -e 's|@JOB_WORKSPACE@|${WORKSPACE}/${stageName}|g' \\
                     -e 's|@STAGE_NAME@|${stageName}|g' \\
                     ${coverageConfigFile}
                 cat ${coverageConfigFile}
             """
-        } else {
-            sh "mkdir -p ${llmSrc}/${stageName} && : > ${coverageConfigFile}"
         }
 
         // Allocate a unique port section for this container to avoid port conflicts
@@ -6221,7 +6286,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // Passed separately so run_tests.py also narrows its --collect-only step.
         def pytestTargetArgs = getInfraDryRunPytestTargets(testDBList).collect { "--pytest-target ${it}" }.join(" ")
 
-        def containerPIP_LLM_LIB_PATH = "${wheelPath}/tensorrt_llm/libs"
+        def containerPIP_LLM_LIB_PATH = "${TRTLLM_WHL_PATH}/tensorrt_llm/libs"
         def containerLD_LIBRARY_PATH = libraryPaths[1]
         if (!containerLD_LIBRARY_PATH.contains("${containerPIP_LLM_LIB_PATH}:")) {
             echo "Prepend ${containerPIP_LLM_LIB_PATH} into \${LD_LIBRARY_PATH}"
